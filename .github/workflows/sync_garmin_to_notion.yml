@@ -1,0 +1,159 @@
+name: Sync Garmin to Notion
+
+on:
+  schedule:
+    - cron: "30 12 * * *" # UTC time, which is 20:30 Taipei time   
+      #timezone: "Asia/Taipei" #run at 20:30 Taipei time every day
+  workflow_dispatch: # 保留網頁一鍵手動執行的綠色按鈕
+
+#env:
+#TZ: "Asia/Taipei" #change time setting to onschedule ,direct use Taipei timezone in cron instead
+#FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true #I I will disable this env variable because I will use uv to run python scripts instead of nodejs actions
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest # Specify exact version 22.04 instead of ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4 #  means  action to download a copy of your repository onto the runner, so later steps can read and work with the code.
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync
+
+      - name: Run script
+        env:
+          GARMIN_AUTH_TOKEN: ${{ secrets.GARMIN_AUTH_TOKEN }}
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_DB_ID: ${{ secrets.NOTION_DB_ID }}
+          NOTION_PR_DB_ID: ${{ secrets.NOTION_PR_DB_ID }}
+          NOTION_STEPS_DB_ID: ${{ secrets.NOTION_STEPS_DB_ID }}
+          NOTION_SLEEP_DB_ID: ${{ secrets.NOTION_SLEEP_DB_ID }}
+          NOTION_HEALTH_METRICS_DB_ID: ${{ secrets.NOTION_HEALTH_METRICS_DB_ID }}
+          NOTION_WELLNESS_DB_ID: ${{ secrets.NOTION_WELLNESS_DB_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          HEIGHT_CM: "175"
+          GARMIN_ACTIVITIES_FETCH_LIMIT: "10"
+          TZ: "Asia/Taipei"
+          # 注意：token的讀取/寫回已經改成用D1集中管理(見 _get_garmin_client.py)，
+          # 不再需要 GARMIN_TOKEN_OUTPUT_PATH 這個檔案輸出路徑，
+          # 也不再需要下面那個「寫回GitHub Secret」的獨立步驟。
+          # GARMIN_AUTH_TOKEN 這個Secret現在只在D1是空的時候(例如第一次執行)當作起始值用。
+        run:
+          | #`run: |` 多行指令**預設等同加了 `set -e`**——只要前一行指令失敗，後面的指令就不會執行
+          # 注意：預設環境沒有開啟 pipefail，加上 tee 管線後錯誤會被吃掉，所以這裡明確加上
+          set -o pipefail
+          echo "開始執行定時任務..."
+          uv run python -m src.workflows.garmin-activities 2>&1 | tee -a error.log
+          uv run python -m src.workflows.personal-records 2>&1 | tee -a error.log
+          uv run python -m src.workflows.daily-steps 2>&1 | tee -a error.log
+          uv run python -m src.workflows.sleep-data 2>&1 | tee -a error.log
+          uv run python -m src.workflows.health-metrics 2>&1 | tee -a error.log
+          uv run python -m src.workflows.wellness 2>&1 | tee -a error.log
+
+      # 情況一：成功通知 (同時送出 Telegram 與 LINE(disabled)，不包含 Log,and add Discord notification)
+      - name: Send Notification on Success
+        if: success()
+        env:
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_NUMBER: ${{ github.run_number }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TG_TO: ${{ secrets.TELEGRAM_TO }}
+          LINE_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_TO: ${{ secrets.LINE_USER_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          set -o pipefail
+          # 1. 組合純文字訊息
+          MESSAGE=$(printf "✅ GitHub Action 排程任務執行成功！\n工作流程：%s\n執行編號：#%s" \
+            "$WORKFLOW_NAME" "$RUN_NUMBER")
+
+          # 2. 發送給 Telegram
+          curl -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_TO}" \
+            --data-urlencode "text=$MESSAGE"
+
+          ## 3. 發送給 LINE Bot (用 jq 組 JSON，自動處理換行/引號等跳脫問題，避免手動拼字串出錯)
+          #LINE_PAYLOAD=$(jq -n --arg to "$LINE_TO" --arg text "$MESSAGE" \
+          # '{to: $to, messages: [{type: "text", text: $text}]}')
+          #url -X POST "https://api.line.me/v2/bot/message/push" \
+          # -H "Content-Type: application/json" \
+          # -H "Authorization: Bearer ${LINE_TOKEN}" \
+          # -d "$LINE_PAYLOAD"
+
+
+          # 4. 發送給 Discord，並檢查 HTTP 回應
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "::error::DISCORD_WEBHOOK_URL 未設定或 Secret 為空"
+            exit 1
+          fi
+          #使用 jq 自動產生正確的 JSON，而不是手動拼接字串。jq 正確處理訊息中的換行、引號及特殊字元。
+          DISCORD_PAYLOAD=$(jq -n --arg content "$MESSAGE" \
+            '{content: $content}')
+
+          curl --silent --show-error --fail-with-body \
+            --retry 2 --retry-delay 2 \
+            -X POST "${DISCORD_WEBHOOK_URL}" \
+            -H "Content-Type: application/json" \
+            -d "$DISCORD_PAYLOAD"
+
+        # 情況二：失敗警告 (同時送出 Telegram 與 LINE，並包含最後 15 行 Log, and Discord)
+      - name: Send Notification on Failure
+        if: failure()
+        env:
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TG_TO: ${{ secrets.TELEGRAM_TO }}
+          LINE_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_TO: ${{ secrets.LINE_USER_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          set -o pipefail
+          # 1. 撈取最後 15 行 Log
+          FAILED_LOG=$(tail -n 15 error.log 2>/dev/null || echo "無法取得日誌檔案")
+
+          # 2. 組合 Telegram 專用的 Markdown 訊息 (包含 ``` 程式碼框)
+          TG_MESSAGE=$(printf "❌ 警告：GitHub Action 排程任務執行失敗！\n工作流程：%s\n執行編號：#%s\n\n📝 錯誤日誌摘要 (最後 15 行)：\n\`\`\`\n%s\n\`\`\`\n\n🔍 檢查完整錯誤日誌：\n%s" \
+            "$WORKFLOW_NAME" "$RUN_NUMBER" "$FAILED_LOG" "$RUN_URL")
+
+          ## 3. 組合 LINE 專用的純文字訊息 (LINE 不支援 Markdown ``` 語法，所以不加程式碼框)
+          #INE_MESSAGE=$(printf "❌ 警告：GitHub Action 排程任務執行失敗！\n工作流程：%s\n執行編號：#%s\n\n📝 錯誤日誌摘要 (最後 15 行)：#\n%s\n\n🔍 檢查完整錯誤日誌：\n%s" \
+          #  "$WORKFLOW_NAME" "$RUN_NUMBER" "$FAILED_LOG" "$RUN_URL")
+
+          # 4. 發送給 Telegram
+          curl -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_TO}" \
+            --data-urlencode "text=$TG_MESSAGE" \
+            -d "parse_mode=Markdown"
+
+
+          # 5. 發送給 Discord，並檢查 HTTP 回應
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "::error::DISCORD_WEBHOOK_URL 未設定或 Secret 為空"
+            exit 1
+          fi
+
+          DISCORD_PAYLOAD=$(jq -n --arg content "$TG_MESSAGE" \
+            '{content: $content}')
+
+          curl --silent --show-error --fail-with-body \
+            --retry 2 --retry-delay 2 \
+            -X POST "${DISCORD_WEBHOOK_URL}" \
+            -H "Content-Type: application/json" \
+            -d "$DISCORD_PAYLOAD"
+
+
+
+          ## 6. 發送給 LINE Bot (一樣用 jq 組 JSON，log 內容不管有沒有引號/換行都能正確處理)
+          #LINE_PAYLOAD=$(jq -n --arg to "$LINE_TO" --arg text "$LINE_MESSAGE" \
+          #  '{to: $to, messages: [{type: "text", text: $text}]}')
+          #url -X POST "https://api.line.me/v2/bot/message/push" \
+          #  -H "Content-Type: application/json" \
+          #  -H "Authorization: Bearer ${LINE_TOKEN}" \
+          # -d "$LINE_PAYLOAD"
